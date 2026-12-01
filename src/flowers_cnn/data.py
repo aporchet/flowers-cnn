@@ -19,6 +19,7 @@ import torch
 from PIL import Image
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset
+from torchvision import models as tvm_weights
 from torchvision import transforms as T
 
 # --------------------------------------------------------------------------- chemins & constantes
@@ -173,12 +174,14 @@ def get_transforms(train: bool, img_size: int = 224) -> T.Compose:
     return T.Compose([*aug, T.ToTensor(), T.Normalize(IMAGENET_MEAN, IMAGENET_STD)])
 
 
-def get_timm_transforms(model: torch.nn.Module, train: bool = False):
-    """Transforms attendus par un modèle timm (ex. EfficientNet-B2 de Hugging Face), lus dans sa config."""
-    import timm.data
+def get_hf_transforms():
+    """Transforms d'évaluation de l'EfficientNet-B2 de torchvision (architecture du modèle Hugging Face) :
+    Resize + CenterCrop à la résolution native de B2, interpolation bicubique, normalisation ImageNet.
 
-    cfg = timm.data.resolve_data_config({}, model=model)
-    return timm.data.create_transform(**cfg, is_training=train)
+    La fiche du modèle HF ne précise pas le prétraitement utilisé à l'entraînement : ceci est
+    le prétraitement standard associé à l'architecture.
+    """
+    return tvm_weights.EfficientNet_B2_Weights.IMAGENET1K_V1.transforms()
 
 
 # --------------------------------------------------------------------------- Dataset & DataLoaders
