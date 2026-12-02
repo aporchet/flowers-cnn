@@ -1,0 +1,6 @@
+# @package _global_
+# Baseline entraînée from scratch (pas de fine-tuning)
+finetune:
+  name: none
+train:
+  lr: 1.0e-3

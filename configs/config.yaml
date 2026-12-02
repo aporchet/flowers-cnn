@@ -1,0 +1,37 @@
+# Configuration principale (Hydra). Surcharge en ligne de commande, ex. :
+#   uv run python -m flowers_cnn.train model=vgg16 finetune=full train.lr=5e-5
+defaults:
+  - _self_                # en premier : les groupes model / finetune peuvent surcharger les valeurs ci-dessous
+  - model: baseline
+  - finetune: none
+
+seed: 42
+tag: null      # suffixe optionnel de la clé du run (ex. tag=lr5e-5) pour distinguer deux variantes
+force: false   # true : réentraîne même si un run terminé existe déjà pour cette config
+
+data:
+  split: resplit          # resplit (70/15/15) | official
+  images_per_class: null  # null = tout le train ; sinon k images par classe
+  img_size: 224
+  batch_size: 32
+  cache: true             # true : images redimensionnées (plus petit côté 320 px, data/cache_320/) ; false : originales
+  num_workers: 2          # chaque worker est un processus Python complet (RAM) : 2 = bon compromis sur 16 Go
+
+train:
+  max_epochs: 50
+  patience: 5             # early stopping sur l'accuracy de validation
+  optimizer: adamw        # adamw | sgd
+  lr: 1.0e-3              # surchargé par le groupe finetune
+  weight_decay: 1.0e-4
+  label_smoothing: 0.0
+  amp: true               # précision mixte sur GPU
+
+mlflow:
+  experiment: flowers-cnn
+
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  sweep:
+    dir: multirun/${now:%Y-%m-%d}/${now:%H-%M-%S}
+    subdir: ${hydra.job.num}

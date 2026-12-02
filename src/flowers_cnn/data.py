@@ -9,17 +9,19 @@ from __future__ import annotations
 
 import io
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from PIL import Image
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset
-from torchvision import models as tvm_weights
 from torchvision import transforms as T
 
 # --------------------------------------------------------------------------- chemins & constantes
@@ -29,6 +31,8 @@ PROJECT_ROOT = (
 )  # src/flowers_cnn/data.py -> racine du projet
 RAW_DIR = PROJECT_ROOT / "data" / "raw"
 SPLITS_DIR = PROJECT_ROOT / "data" / "splits"
+CACHE_SHORT_SIDE = 320
+CACHE_DIR = PROJECT_ROOT / "data" / f"cache_{CACHE_SHORT_SIDE}"
 
 OFFICIAL_FILES = {
     "train": "train-*.parquet",
@@ -65,9 +69,76 @@ def load_official_split(split: str, raw_dir: Path = RAW_DIR) -> pd.DataFrame:
     )
 
 
-def load_all_official(raw_dir: Path = RAW_DIR) -> dict[str, pd.DataFrame]:
-    """Charge les trois splits officiels : {'train': df, 'validation': df, 'test': df}."""
-    return {s: load_official_split(s, raw_dir) for s in OFFICIAL_FILES}
+def load_all_official(cache: bool = False) -> dict[str, pd.DataFrame]:
+    """Charge les trois splits officiels : {'train': df, 'validation': df, 'test': df}.
+
+    cache=False : images originales (data/raw/) ; cache=True : images redimensionnées (data/cache_320/),
+    créées au premier appel si besoin. L'ordre des images est identique dans les deux cas.
+    """
+    data_dir = build_resized_cache() if cache else RAW_DIR
+    return {s: load_official_split(s, data_dir) for s in OFFICIAL_FILES}
+
+
+# --------------------------------------------------------------------------- cache d'images redimensionnées
+
+
+def _resize_jpeg(img_bytes: bytes, short_side: int, quality: int) -> bytes:
+    """Redimensionne (sans jamais agrandir) pour que le plus petit côté fasse short_side px."""
+    img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    w, h = img.size
+    scale = short_side / min(w, h)
+    if scale < 1:
+        img = img.resize((round(w * scale), round(h * scale)), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def build_resized_cache(
+    short_side: int = CACHE_SHORT_SIDE,
+    quality: int = 95,
+    raw_dir: Path = RAW_DIR,
+    cache_dir: Path = CACHE_DIR,
+    overwrite: bool = False,
+) -> Path:
+    """Crée une copie des parquet avec des images redimensionnées (plus petit côté = short_side px).
+
+    Même schéma, même ordre des lignes et mêmes métadonnées (noms des classes) que les originaux.
+    Ne fait rien si le cache existe déjà (sauf overwrite=True). Renvoie le dossier du cache.
+    """
+    cache_dir = Path(cache_dir)
+    raw_files = sorted(Path(raw_dir).glob("*.parquet"))
+    if (
+        not overwrite
+        and raw_files
+        and all((cache_dir / f.name).exists() for f in raw_files)
+    ):
+        return cache_dir
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Création du cache ({short_side} px) dans {cache_dir} ...")
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+        for f in raw_files:
+            table = pq.read_table(f)
+            images = table.column("image").to_pylist()
+            resized = list(
+                pool.map(
+                    lambda d: _resize_jpeg(d["bytes"], short_side, quality), images
+                )
+            )
+            image_col = pa.array(
+                [{"bytes": b, "path": d["path"]} for b, d in zip(resized, images)],
+                type=table.schema.field("image").type,
+            )
+            out = table.set_column(
+                table.schema.get_field_index("image"), "image", image_col
+            )
+            pq.write_table(
+                out.replace_schema_metadata(table.schema.metadata), cache_dir / f.name
+            )
+            print(
+                f"  {f.name} : {f.stat().st_size / 1e6:.0f} Mo -> {(cache_dir / f.name).stat().st_size / 1e6:.0f} Mo"
+            )
+    return cache_dir
 
 
 def load_class_names(raw_dir: Path = RAW_DIR) -> list[str]:
@@ -174,14 +245,15 @@ def get_transforms(train: bool, img_size: int = 224) -> T.Compose:
     return T.Compose([*aug, T.ToTensor(), T.Normalize(IMAGENET_MEAN, IMAGENET_STD)])
 
 
-def get_hf_transforms():
-    """Transforms d'évaluation de l'EfficientNet-B2 de torchvision (architecture du modèle Hugging Face) :
-    Resize + CenterCrop à la résolution native de B2, interpolation bicubique, normalisation ImageNet.
+def get_hf_transforms() -> T.Compose:
+    """Transforms d'évaluation du modèle Hugging Face (Lumia101/Flowers102-EfficientNet-B2).
 
-    La fiche du modèle HF ne précise pas le prétraitement utilisé à l'entraînement : ceci est
-    le prétraitement standard associé à l'architecture.
+    La fiche ne documente pas le prétraitement. Parmi les candidats testés (section 5.3 du notebook),
+    Resize(256) + CenterCrop(224) en bilinéaire est celui qui reproduit le mieux les résultats de l'auteur
+    (943 bonnes réponses en validation dans ses logs TensorBoard, 90,19 % en test sur la fiche).
+    C'est aussi le prétraitement d'évaluation de nos propres modèles.
     """
-    return tvm_weights.EfficientNet_B2_Weights.IMAGENET1K_V1.transforms()
+    return get_transforms(train=False, img_size=224)
 
 
 # --------------------------------------------------------------------------- Dataset & DataLoaders
@@ -205,9 +277,14 @@ class FlowersDataset(Dataset):
         return img, self.labels[i]
 
 
-def get_split_dfs(split: str = "resplit", seed: int = 42) -> dict[str, pd.DataFrame]:
-    """Renvoie les DataFrames train/validation/test pour split='official' ou split='resplit' (70/15/15)."""
-    dfs = load_all_official()
+def get_split_dfs(
+    split: str = "resplit", seed: int = 42, cache: bool = True
+) -> dict[str, pd.DataFrame]:
+    """Renvoie les DataFrames train/validation/test pour split='official' ou split='resplit' (70/15/15).
+
+    cache=True : images redimensionnées (data/cache_320/), beaucoup plus rapides à décoder.
+    """
+    dfs = load_all_official(cache=cache)
     if split == "official":
         return dfs
     if split == "resplit":
@@ -222,16 +299,18 @@ def make_dataloaders(
     img_size: int = 224,
     num_workers: int = 0,
     seed: int = 42,
+    cache: bool = True,
     train_transform=None,
     eval_transform=None,
 ) -> dict[str, DataLoader]:
     """DataLoaders train/validation/test.
 
     images_per_class : si renseigné, le train est réduit à k images par classe (val/test inchangés).
-    train_transform / eval_transform : par défaut get_transforms(...) ; à remplacer pour le modèle timm.
+    train_transform / eval_transform : par défaut get_transforms(...) ; get_hf_transforms() pour le modèle HF.
     num_workers : sous Windows, > 0 nécessite que le script soit protégé par `if __name__ == "__main__":`.
+    cache : True = images redimensionnées (data/cache_320/), False = images originales.
     """
-    dfs = get_split_dfs(split, seed)
+    dfs = get_split_dfs(split, seed, cache)
     if images_per_class is not None:
         dfs["train"] = subsample_per_class(dfs["train"], images_per_class, seed)
 
@@ -239,29 +318,30 @@ def make_dataloaders(
     eval_tf = eval_transform or get_transforms(train=False, img_size=img_size)
 
     g = torch.Generator().manual_seed(seed)
-    pin = torch.cuda.is_available()
+    common = {
+        "batch_size": batch_size,
+        "num_workers": num_workers,
+        "pin_memory": torch.cuda.is_available(),
+    }
+    # train / validation : workers gardés en vie entre les epochs (sinon recréés à chaque epoch).
+    # test : utilisé une seule fois -> workers non persistants, pour ne pas occuper de RAM pendant l'entraînement.
+    persistent = {"persistent_workers": num_workers > 0}
     return {
         "train": DataLoader(
             FlowersDataset(dfs["train"], train_tf),
-            batch_size=batch_size,
             shuffle=True,
             generator=g,
-            num_workers=num_workers,
-            pin_memory=pin,
+            **common,
+            **persistent,
         ),
         "validation": DataLoader(
             FlowersDataset(dfs["validation"], eval_tf),
-            batch_size=batch_size,
             shuffle=False,
-            num_workers=num_workers,
-            pin_memory=pin,
+            **common,
+            **persistent,
         ),
         "test": DataLoader(
-            FlowersDataset(dfs["test"], eval_tf),
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            pin_memory=pin,
+            FlowersDataset(dfs["test"], eval_tf), shuffle=False, **common
         ),
     }
 
@@ -368,3 +448,8 @@ def show_augmentations(
         ax.axis("off")
     fig.tight_layout()
     return fig
+
+
+if __name__ == "__main__":
+    # uv run python -m flowers_cnn.data  -> crée le cache d'images redimensionnées
+    build_resized_cache()

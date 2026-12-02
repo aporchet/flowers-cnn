@@ -1,0 +1,5 @@
+name: baseline
+channels: [32, 64, 128]   # un bloc Conv/ReLU/MaxPool par valeur
+pool_output: 4
+hidden: 256
+dropout: 0.5

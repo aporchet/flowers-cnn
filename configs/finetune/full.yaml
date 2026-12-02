@@ -1,0 +1,6 @@
+# @package _global_
+# Toutes les couches entraînées à partir des poids ImageNet : lr plus faible pour ne pas détruire les poids pré-entraînés
+finetune:
+  name: full
+train:
+  lr: 1.0e-4

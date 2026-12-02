@@ -1,0 +1,6 @@
+# @package _global_
+# Backbone gelé, seule la tête est entraînée
+finetune:
+  name: head
+train:
+  lr: 1.0e-3
